@@ -1,13 +1,15 @@
-# ESP32-S3 BLE LED Controller
+# ESP32-S3 WiFi LED Controller
 
-This project runs on an ESP32-S3 board and exposes a Bluetooth Low Energy (BLE) server that controls a set of LEDs.
+This project runs on an ESP32-S3 board and exposes a WiFi HTTP + WebSocket server that controls a set of LEDs. It is the WiFi counterpart of the BLE version on the `main` branch.
 
 ## What this project does
 
 - Initializes 5 LEDs on ESP32-S3 GPIO pins
-- Starts a BLE GATT server with read/write and notify characteristics
-- Allows BLE clients to send commands that turn LEDs on/off or toggle individual LEDs
-- Sends periodic BLE notifications while a client is connected
+- Connects to WiFi (or starts AP mode if connection fails)
+- Starts an HTTP server with REST API endpoints for LED control
+- Starts a WebSocket server for real-time notifications
+- Serves an embedded web dashboard for browser-based control
+- Registers mDNS so the device is reachable at `edgehax-s3.local`
 
 ## Hardware and pin mapping
 
@@ -21,102 +23,103 @@ The LEDs are connected to these GPIOs:
 
 > Note: GPIO 39 is not used because it is input-only on ESP32-S3.
 
-## BLE services and characteristics
+## WiFi configuration
 
-The sketch exposes two services:
+Edit these constants in `src/main.cpp` before uploading:
 
-### Service 1
-- UUID: `12345678-1234-1234-1234-123456789012`
-- Characteristic 1: `abcdef01-1234-1234-1234-abcdef012345`
-  - Read / Write
-- Characteristic 2: `abcdef02-1234-1234-1234-abcdef012345`
-  - Read / Notify
+```cpp
+const char* WIFI_SSID     = "YOUR_SSID";
+const char* WIFI_PASSWORD = "YOUR_PASSWORD";
+```
 
-### Service 2
-- UUID: `87654321-4321-4321-4321-210987654321`
-- Characteristic 1: `fedcba98-7654-3210-fedc-ba9876543210`
-  - Write only
+If WiFi connection fails after 20 seconds, the device starts in **AP mode**:
+- Network: `EdgeHax-S3-Setup`
+- Password: `edgehax123`
+- Dashboard: `http://192.168.4.1`
 
-### Service 3
-- UUID: `abcdef10-1234-1234-1234-abcdef012345`
-- Characteristic 1: `abcdef11-1234-1234-1234-abcdef012345`
-  - Write only (blink control)
-- Characteristic 2: `abcdef12-1234-1234-1234-abcdef012345`
-  - Read only (blink state)
+## REST API endpoints
+
+### GET /api/status
+Returns device status and uptime.
+```json
+{ "uptime": 12345, "status": "ready", "device": "EdgeHax-S3", "ip": "192.168.1.x" }
+```
+
+### GET /api/leds
+Returns current LED states.
+```json
+{ "leds": [{"index":0,"pin":40,"on":false,"activeLow":false}, ...] }
+```
+
+### POST /api/command
+Send LED commands. Body is JSON:
+
+| Command | JSON Body | Description |
+|---|---|---|
+| PING | `{"cmd": 1}` | Status becomes "pong" |
+| Rename | `{"cmd": 2, "payload": "newname"}` | Update status text |
+| All ON | `{"cmd": 3}` | Turn all LEDs on |
+| All OFF | `{"cmd": 4}` | Turn all LEDs off |
+| Toggle | `{"cmd": 5, "index": 2}` | Toggle LED at index |
+| Set | `{"cmd": 6, "index": 1, "state": 1}` | Set LED on/off |
+
+### POST /api/rw
+Echo endpoint. Returns whatever JSON you send.
+
+### GET /api/blink
+Returns blink feedback state: `{"enabled": true}`
+
+### POST /api/blink
+Control blink feedback: `{"cmd": 0}` disable, `{"cmd": 1}` enable, `{"cmd": 2}` toggle.
+
+## WebSocket (port 81)
+
+Connect to `ws://<device-ip>:81/` for real-time notifications.
+
+### Incoming messages (from device)
+Every 2 seconds while connected:
+```json
+{ "tick": 1, "status": "ready", "uptime": 12345, "leds": [false, false, false, false, false] }
+```
+
+### Outgoing messages (to device)
+You can also send commands via WebSocket:
+```json
+{ "type": "command", "cmd": 3 }
+{ "type": "command", "cmd": 5, "index": 2 }
+{ "type": "blink", "cmd": 1 }
+```
+
+## Web dashboard
+
+Open `http://edgehax-s3.local` (or the device IP) in any browser to access the built-in dashboard with:
+- Real-time LED state display
+- Toggle individual LEDs
+- All ON / All OFF buttons
+- Blink feedback control
+- Live WebSocket status log
 
 ## LED blink feedback
 
-The sketch uses LED blink feedback for BLE operations:
-
-- BLE read operations blink LED 0 (`GPIO 40`)
-- BLE write operations blink LED 1 (`GPIO 41`)
-- BLE notifications cycle through all LEDs one by one
-
-A separate blink-control service allows enabling or disabling this feedback.
-
-### Blink control commands
-
-Write a single byte to `abcdef11-1234-1234-1234-abcdef012345`:
-
-- `0x00` — disable blink feedback
-- `0x01` — enable blink feedback
-- `0x02` — toggle blink feedback
-
-Read the blink state from `abcdef12-1234-1234-1234-abcdef012345`:
-
-- returns `enabled` or `disabled`
-
-## BLE command format
-
-Commands are sent as raw byte payloads to the write-only characteristic `fedcba98-7654-3210-fedc-ba9876543210`.
-
-### Supported commands
-
-1. `0x03` — Turn all LEDs ON
-   - Updates all LEDs to the ON state
-
-2. `0x04` — Turn all LEDs OFF
-   - Updates all LEDs to the OFF state
-
-3. `0x05 [index]` — Toggle an LED
-   - `index` is a single byte from `0` to `4`
-   - Example: `0x05 0x02` toggles LED 2
-
-4. `0x06 [index][state]` — Set one LED explicitly
-   - `index` is a single byte from `0` to `4`
-   - `state` is `0x00` for OFF or any non-zero byte for ON
-   - Example: `0x06 0x01 0x01` sets LED 1 ON
-
-### Additional BLE behavior
-
-- `0x01` — PING
-  - Responds by updating internal status to `pong`
-- `0x02 + text` — Rename status
-  - Payload after `0x02` becomes part of the status text
-
-## Notification behavior
-
-When a BLE client is connected, the device sends a notification every 2 seconds on the notify characteristic `abcdef02-1234-1234-1234-abcdef012345`.
-
-The notification message contains:
-
-- a tick counter
-- the current status string
+Same as the BLE version:
+- HTTP read operations blink LED 0 (`GPIO 40`)
+- HTTP write operations blink LED 1 (`GPIO 41`)
+- WebSocket notifications cycle through all LEDs
 
 ## Build and upload
 
 This project uses PlatformIO.
 
 1. Open the workspace in VS Code.
-2. Set `esp32-s3-devkitm-1` as the active environment.
-3. Build with the PlatformIO build command.
+2. Edit WiFi credentials in `src/main.cpp`.
+3. Build with PlatformIO build command.
 4. Upload to the board.
 
 ## Serial monitor
 
-Use the serial monitor at `115200` baud to see startup messages, BLE connection events, and command activity.
+Use the serial monitor at `115200` baud to see WiFi connection status, HTTP requests, WebSocket events, and command activity.
 
-## Notes
+## Branches
 
-- This project is BLE-only. WiFi code has been removed.
-- LEDs 3 and 4 are configured as active-low because of board wiring/LED orientation.
+- `main` — BLE version
+- `wifi` — WiFi version (this branch)

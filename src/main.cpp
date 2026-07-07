@@ -1,21 +1,23 @@
-﻿#include <Arduino.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <ArduinoJson.h>
 
-// Device name that will appear when the ESP32 advertises over BLE.
-const char* DEVICE_NAME = "EdgeHax-S3";
+// ─── WiFi credentials ───────────────────────────────────────────────
+// Change these to match your network before uploading.
+const char* WIFI_SSID     = "YOUR_SSID";
+const char* WIFI_PASSWORD = "YOUR_PASSWORD";
+const char* DEVICE_NAME   = "EdgeHax-S3";
+const char* MDNS_HOSTNAME = "edgehax-s3";  // edgehax-s3.local
 
-// This structure holds the GPIO pin and whether the LED is active-low.
-// activeLow=true means the LED turns ON when the pin is LOW.
+// ─── LED configuration (unchanged from BLE version) ─────────────────
 struct LedConfig {
     int pin;
     bool activeLow;
 };
 
-// We are using five LEDs on pins 40-44.
-// GPIO39 is omitted because it is input-only on the ESP32-S3.
 const LedConfig ledPins[] = {
     {40, false},
     {41, false},
@@ -24,210 +26,98 @@ const LedConfig ledPins[] = {
     {44, true}
 };
 const size_t ledCount = sizeof(ledPins) / sizeof(ledPins[0]);
-
-// Track whether each LED is currently ON or OFF.
 bool ledStates[ledCount] = {false};
 
-// BLE objects. These are stored globally so the callbacks can use them.
-static BLEServer* pServer = nullptr;
-static BLECharacteristic* pROChar = nullptr;
-static BLECharacteristic* pRWChar = nullptr;
-static BLECharacteristic* pNtfChar = nullptr;
-static BLECharacteristic* pCmdChar = nullptr;
-static BLECharacteristic* pStsChar = nullptr;
-static BLECharacteristic* pBlinkCtrlChar = nullptr;
-static BLECharacteristic* pBlinkStatusChar = nullptr;
+// ─── Server objects ─────────────────────────────────────────────────
+WebServer server(80);
+WebSocketsServer webSocket(81);
 
-// State values used by the application.
-static bool deviceConnected = false;  // true when a BLE client is connected
-static String statusValue = "idle"; // text shown by the status characteristic
-static bool blinkEnabled = true;     // controls whether LED blink feedback is active
-static size_t notifyBlinkIndex = 0;  // cycles through LEDs for notifications
-
-// How often BLE notifications are sent while connected.
+// ─── State ──────────────────────────────────────────────────────────
+static bool clientConnected = false;
+static String statusValue   = "idle";
+static bool blinkEnabled    = true;
+static size_t notifyBlinkIndex = 0;
 const unsigned long notifyInterval = 2000;
 
-// Helper to return the correct HIGH/LOW state based on activeLow wiring.
-inline int ledOnState(bool activeLow) {
-    return activeLow ? LOW : HIGH;
-}
+// ─── LED helpers (unchanged from BLE version) ───────────────────────
+inline int ledOnState(bool activeLow)  { return activeLow ? LOW : HIGH; }
+inline int ledOffState(bool activeLow) { return activeLow ? HIGH : LOW; }
 
-inline int ledOffState(bool activeLow) {
-    return activeLow ? HIGH : LOW;
-}
-
-// Blink a single LED for a short duration and then restore its previous state.
-// If blink feedback is disabled, this function does nothing.
 void blinkLed(size_t index, unsigned long durationMs = 100) {
-    if (!blinkEnabled || index >= ledCount) {
-        return;
-    }
-
+    if (!blinkEnabled || index >= ledCount) return;
     bool previousOn = ledStates[index];
-    int blinkState = ledOnState(ledPins[index].activeLow);
-    int restoreState = previousOn ? ledOnState(ledPins[index].activeLow) : ledOffState(ledPins[index].activeLow);
-
-    digitalWrite(ledPins[index].pin, blinkState);
+    digitalWrite(ledPins[index].pin, ledOnState(ledPins[index].activeLow));
     delay(durationMs);
+    int restoreState = previousOn ? ledOnState(ledPins[index].activeLow) : ledOffState(ledPins[index].activeLow);
     digitalWrite(ledPins[index].pin, restoreState);
 }
 
-// These helper functions associate read/write/notify actions with specific LEDs.
-inline size_t getReadBlinkLed() {
-    return 0; // use LED 0 for read events
-}
+inline size_t getReadBlinkLed()   { return 0; }
+inline size_t getWriteBlinkLed()  { return 1; }
+inline size_t getNotifyBlinkLed() { return notifyBlinkIndex % ledCount; }
 
-inline size_t getWriteBlinkLed() {
-    return 1; // use LED 1 for write events
-}
-
-inline size_t getNotifyBlinkLed() {
-    return notifyBlinkIndex % ledCount;
-}
-
-// Control a single LED on or off.
-// This updates the internal state and writes the physical GPIO.
 void setLedState(size_t index, bool on) {
-    if (index >= ledCount) {
-        Serial.printf("[LED] Invalid index %u\n", (unsigned)index);
-        return;
-    }
-
+    if (index >= ledCount) { Serial.printf("[LED] Invalid index %u\n", (unsigned)index); return; }
     ledStates[index] = on;
     digitalWrite(ledPins[index].pin, on ? ledOnState(ledPins[index].activeLow) : ledOffState(ledPins[index].activeLow));
     Serial.printf("[LED] GPIO %d -> %s\n", ledPins[index].pin, on ? "ON" : "OFF");
 }
 
-// Turn all LEDs on or all LEDs off.
 void setAllLeds(bool on) {
-    for (size_t i = 0; i < ledCount; ++i) {
-        setLedState(i, on);
-    }
+    for (size_t i = 0; i < ledCount; ++i) setLedState(i, on);
 }
 
-// Update the status string and also write it to the status characteristic.
 void updateStatus(const String& value) {
     statusValue = value;
-    if (pStsChar) {
-        pStsChar->setValue(statusValue.c_str());
+}
+
+void initLeds() {
+    for (size_t i = 0; i < ledCount; ++i) {
+        pinMode(ledPins[i].pin, OUTPUT);
+        digitalWrite(ledPins[i].pin, ledOffState(ledPins[i].activeLow));
+        Serial.printf("[LED] GPIO %d initialized as OUTPUT\n", ledPins[i].pin);
     }
 }
 
-// BLE server connection callbacks.
-class ServerCallbacks : public BLEServerCallbacks {
-    void onConnect(BLEServer* pServer) override {
-        deviceConnected = true;
-        updateStatus("connected");
-        Serial.println("[BLE] Client connected");
-    }
-
-    void onDisconnect(BLEServer* pServer) override {
-        deviceConnected = false;
-        updateStatus("idle");
-        Serial.println("[BLE] Client disconnected");
-        pServer->getAdvertising()->start();
-        Serial.println("[BLE] Advertising...");
-    }
-};
-
-// Read callback for a readable characteristic.
-// This is where we perform the LED blink on read events.
-class ROCallbacks : public BLECharacteristicCallbacks {
-    void onRead(BLECharacteristic* pCharacteristic) override {
-        blinkLed(getReadBlinkLed());
-        char buffer[64];
-        snprintf(buffer, sizeof(buffer), "uptime:%lu", millis());
-        pCharacteristic->setValue(buffer);
-        Serial.printf("[BLE RO] %s\n", buffer);
-    }
-};
-
-// Write callback for a read/write characteristic.
-// This blinks the write LED and echoes data back.
-class RWCallbacks : public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic* pCharacteristic) override {
-        blinkLed(getWriteBlinkLed());
-        std::string value = pCharacteristic->getValue();
-        Serial.print("[BLE RW] ");
-        Serial.println(value.c_str());
-        pCharacteristic->setValue(value);
-    }
-};
-
-// Status characteristic read callback.
-// Also blinks on read so read operations are visible.
-class StsCallbacks : public BLECharacteristicCallbacks {
-    void onRead(BLECharacteristic* pCharacteristic) override {
-        blinkLed(getReadBlinkLed());
-        pCharacteristic->setValue(statusValue.c_str());
-        Serial.printf("[BLE STS] %s\n", statusValue.c_str());
-    }
-};
-
-// BLE command format that is consumed by the write-only command characteristic.
-// Commands are raw bytes.
-// 0x01 - PING (no LED change)
-// 0x02 + text - rename device/status (no LED change)
-// 0x03 - turn ALL LEDs ON
-// 0x04 - turn ALL LEDs OFF
-// 0x05 + [index] - toggle LED at index
-// 0x06 + [index][state] - set LED index to ON/OFF
-void handleCommand(const std::string& data) {
-    if (data.empty()) {
-        return;
-    }
-
-    uint8_t cmdId = static_cast<uint8_t>(data[0]);
-    std::string payload;
-    if (data.size() > 1) {
-        payload = data.substr(1);
-    }
-
-    Serial.printf("[BLE CMD] id=0x%02X payload=%s\n", cmdId, payload.c_str());
-
+// ─── Command handler (same logic as BLE version) ────────────────────
+void handleCommand(uint8_t cmdId, const String& payload) {
+    Serial.printf("[CMD] id=0x%02X\n", cmdId);
     switch (cmdId) {
         case 0x01:
             Serial.println("[CMD] PING");
             updateStatus("pong");
             break;
-
-        case 0x02: {
-            String newName(payload.c_str());
-            Serial.print("[CMD] Device name = ");
-            Serial.println(newName);
-            updateStatus("name:" + newName);
+        case 0x02:
+            Serial.print("[CMD] Rename = "); Serial.println(payload);
+            updateStatus("name:" + payload);
             break;
-        }
-
         case 0x03:
             Serial.println("[CMD] All LEDs ON");
             setAllLeds(true);
             updateStatus("leds:on");
             break;
-
         case 0x04:
             Serial.println("[CMD] All LEDs OFF");
             setAllLeds(false);
             updateStatus("leds:off");
             break;
-
-        case 0x05:
-            if (!payload.empty()) {
-                uint8_t index = static_cast<uint8_t>(payload[0]);
-                if (index < ledCount) {
-                    setLedState(index, !ledStates[index]);
-                    updateStatus(String("led") + index + ":" + (ledStates[index] ? "on" : "off"));
-                } else {
-                    updateStatus("led:invalid-index");
-                }
+        case 0x05: {
+            int index = payload.toInt();
+            if (index >= 0 && (size_t)index < ledCount) {
+                setLedState(index, !ledStates[index]);
+                updateStatus(String("led") + index + ":" + (ledStates[index] ? "on" : "off"));
+            } else {
+                updateStatus("led:invalid-index");
             }
             break;
-
-        case 0x06:
-            if (payload.size() >= 2) {
-                uint8_t index = static_cast<uint8_t>(payload[0]);
-                bool on = payload[1] != 0;
-                if (index < ledCount) {
+        }
+        case 0x06: {
+            // payload = "index,state"  e.g. "2,1"
+            int commaPos = payload.indexOf(',');
+            if (commaPos > 0) {
+                int index = payload.substring(0, commaPos).toInt();
+                bool on = payload.substring(commaPos + 1).toInt() != 0;
+                if (index >= 0 && (size_t)index < ledCount) {
                     setLedState(index, on);
                     updateStatus(String("led") + index + ":" + (on ? "on" : "off"));
                 } else {
@@ -235,197 +125,432 @@ void handleCommand(const std::string& data) {
                 }
             }
             break;
-
+        }
         default:
-            Serial.println("[CMD] Unknown command");
-            updateStatus("unknown");
-            break;
+            Serial.println("[CMD] Unknown"); updateStatus("unknown"); break;
     }
 }
 
-// This callback handles writes to the command characteristic.
-class CmdCallbacks : public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic* pCharacteristic) override {
-        blinkLed(getWriteBlinkLed());
-        std::string value = pCharacteristic->getValue();
-        handleCommand(value);
+void handleBlinkControl(uint8_t cmd) {
+    switch (cmd) {
+        case 0x00: blinkEnabled = false; updateStatus("blink:off"); break;
+        case 0x01: blinkEnabled = true;  updateStatus("blink:on");  break;
+        case 0x02: blinkEnabled = !blinkEnabled;
+                   updateStatus(String("blink:") + (blinkEnabled ? "on" : "off")); break;
+        default: Serial.printf("[BLINK] Unknown 0x%02X\n", cmd); break;
     }
-};
+    Serial.printf("[BLINK] %s\n", blinkEnabled ? "enabled" : "disabled");
+}
 
-// Blink control commands are separate from the main command service.
-// This allows the app to enable/disable blink feedback without affecting LED commands.
-void handleBlinkControl(const std::string& data) {
-    if (data.empty()) {
+// ─── HTTP Route Handlers ────────────────────────────────────────────
+void sendCors() {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.sendHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+void handleGetStatus() {
+    blinkLed(getReadBlinkLed());
+    sendCors();
+    JsonDocument doc;
+    doc["uptime"] = millis();
+    doc["status"] = statusValue;
+    doc["device"] = DEVICE_NAME;
+    doc["ip"] = WiFi.localIP().toString();
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+    Serial.println("[HTTP] GET /api/status");
+}
+
+void handleGetLeds() {
+    blinkLed(getReadBlinkLed());
+    sendCors();
+    JsonDocument doc;
+    JsonArray arr = doc["leds"].to<JsonArray>();
+    for (size_t i = 0; i < ledCount; ++i) {
+        JsonObject led = arr.add<JsonObject>();
+        led["index"] = i;
+        led["pin"] = ledPins[i].pin;
+        led["on"] = ledStates[i];
+        led["activeLow"] = ledPins[i].activeLow;
+    }
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+    Serial.println("[HTTP] GET /api/leds");
+}
+
+void handlePostRw() {
+    blinkLed(getWriteBlinkLed());
+    sendCors();
+    String body = server.arg("plain");
+    Serial.printf("[HTTP] POST /api/rw body=%s\n", body.c_str());
+    // Echo back
+    server.send(200, "application/json", body);
+}
+
+void handlePostCommand() {
+    blinkLed(getWriteBlinkLed());
+    sendCors();
+    String body = server.arg("plain");
+    Serial.printf("[HTTP] POST /api/command body=%s\n", body.c_str());
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, body);
+    if (err) {
+        server.send(400, "application/json", "{\"error\":\"invalid json\"}");
         return;
     }
-    uint8_t cmd = static_cast<uint8_t>(data[0]);
-    switch (cmd) {
-        case 0x00:
-            blinkEnabled = false;
-            Serial.println("[BLINK] Disabled blink feedback");
-            if (pBlinkStatusChar) {
-                pBlinkStatusChar->setValue("disabled");
+
+    uint8_t cmd = doc["cmd"] | 0;
+    String payload = doc["payload"] | "";
+    // For toggle/set commands, also accept "index" and "state" fields
+    if (cmd == 0x05 && doc["index"].is<int>()) {
+        payload = String((int)doc["index"]);
+    } else if (cmd == 0x06 && doc["index"].is<int>()) {
+        int state = doc["state"] | 0;
+        payload = String((int)doc["index"]) + "," + String(state);
+    }
+
+    handleCommand(cmd, payload);
+
+    JsonDocument resp;
+    resp["ok"] = true;
+    resp["status"] = statusValue;
+    // Include current LED states
+    JsonArray arr = resp["leds"].to<JsonArray>();
+    for (size_t i = 0; i < ledCount; ++i) arr.add(ledStates[i]);
+    String out; serializeJson(resp, out);
+    server.send(200, "application/json", out);
+}
+
+void handleGetBlink() {
+    sendCors();
+    JsonDocument doc;
+    doc["enabled"] = blinkEnabled;
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+}
+
+void handlePostBlink() {
+    blinkLed(getWriteBlinkLed());
+    sendCors();
+    String body = server.arg("plain");
+    JsonDocument doc;
+    deserializeJson(doc, body);
+    uint8_t cmd = doc["cmd"] | 0;
+    handleBlinkControl(cmd);
+    JsonDocument resp;
+    resp["ok"] = true;
+    resp["enabled"] = blinkEnabled;
+    String out; serializeJson(resp, out);
+    server.send(200, "application/json", out);
+}
+
+void handleOptions() {
+    sendCors();
+    server.send(204, "", "");
+}
+
+// ─── Dashboard HTML ─────────────────────────────────────────────────
+const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EdgeHax-S3 WiFi Dashboard</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:#0f0f1a;color:#e0e0e0;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:20px}
+h1{font-size:1.6rem;background:linear-gradient(135deg,#6366f1,#8b5cf6,#a78bfa);-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin-bottom:6px}
+.subtitle{color:#888;font-size:.85rem;margin-bottom:20px}
+.card{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:20px;margin-bottom:16px;width:100%;max-width:420px;backdrop-filter:blur(10px)}
+.card h2{font-size:1rem;color:#a78bfa;margin-bottom:12px}
+.status-row{display:flex;justify-content:space-between;padding:6px 0;font-size:.9rem;border-bottom:1px solid rgba(255,255,255,.05)}
+.status-row:last-child{border:none}
+.status-label{color:#888}
+.status-val{color:#e0e0e0;font-weight:600}
+.led-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}
+.led-btn{aspect-ratio:1;border-radius:12px;border:2px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;transition:all .25s;font-size:.75rem;color:#888}
+.led-btn.on{background:rgba(99,102,241,.3);border-color:#6366f1;color:#a78bfa;box-shadow:0 0 20px rgba(99,102,241,.25)}
+.led-btn:hover{transform:scale(1.05);border-color:#8b5cf6}
+.led-dot{width:16px;height:16px;border-radius:50%;background:#333;margin-bottom:6px;transition:all .3s}
+.led-btn.on .led-dot{background:#6366f1;box-shadow:0 0 12px #6366f1}
+.btn-row{display:flex;gap:10px;margin-top:12px}
+.btn{flex:1;padding:10px;border:none;border-radius:10px;font-size:.85rem;font-weight:600;cursor:pointer;transition:all .2s}
+.btn-on{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff}
+.btn-off{background:rgba(255,255,255,.08);color:#e0e0e0}
+.btn:hover{transform:translateY(-1px);opacity:.9}
+.ws-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.ws-dot.connected{background:#22c55e;box-shadow:0 0 6px #22c55e}
+.ws-dot.disconnected{background:#ef4444}
+#log{font-family:monospace;font-size:.75rem;color:#666;max-height:120px;overflow-y:auto;margin-top:8px;padding:8px;background:rgba(0,0,0,.3);border-radius:8px}
+</style>
+</head>
+<body>
+<h1>EdgeHax-S3</h1>
+<p class="subtitle">WiFi LED Controller Dashboard</p>
+
+<div class="card">
+  <h2>Status</h2>
+  <div class="status-row"><span class="status-label">Connection</span><span class="status-val" id="wsStatus"><span class="ws-dot disconnected"></span>Disconnected</span></div>
+  <div class="status-row"><span class="status-label">Device Status</span><span class="status-val" id="devStatus">—</span></div>
+  <div class="status-row"><span class="status-label">Uptime</span><span class="status-val" id="uptime">—</span></div>
+  <div class="status-row"><span class="status-label">Tick</span><span class="status-val" id="tick">—</span></div>
+</div>
+
+<div class="card">
+  <h2>LED Control</h2>
+  <div class="led-grid" id="ledGrid"></div>
+  <div class="btn-row">
+    <button class="btn btn-on" onclick="sendCmd(3)">All ON</button>
+    <button class="btn btn-off" onclick="sendCmd(4)">All OFF</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Blink Feedback</h2>
+  <div class="btn-row">
+    <button class="btn btn-on" onclick="sendBlink(1)">Enable</button>
+    <button class="btn btn-off" onclick="sendBlink(0)">Disable</button>
+    <button class="btn btn-off" onclick="sendBlink(2)">Toggle</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Log</h2>
+  <div id="log"></div>
+</div>
+
+<script>
+const API=window.location.origin;
+let ws;
+const ledGrid=document.getElementById('ledGrid');
+const log=document.getElementById('log');
+
+function addLog(msg){
+  const d=document.createElement('div');
+  d.textContent=new Date().toLocaleTimeString()+' '+msg;
+  log.prepend(d);
+  while(log.children.length>30)log.removeChild(log.lastChild);
+}
+
+function initLedGrid(){
+  for(let i=0;i<5;i++){
+    const b=document.createElement('button');
+    b.className='led-btn';b.id='led'+i;
+    b.innerHTML='<div class="led-dot"></div>LED '+i;
+    b.onclick=()=>sendCmd(5,{index:i});
+    ledGrid.appendChild(b);
+  }
+}
+
+function updateLeds(states){
+  states.forEach((on,i)=>{
+    const b=document.getElementById('led'+i);
+    if(b)b.className='led-btn'+(on?' on':'');
+  });
+}
+
+async function sendCmd(cmd,extra={}){
+  try{
+    const body=JSON.stringify({cmd,...extra});
+    const r=await fetch(API+'/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body});
+    const d=await r.json();
+    if(d.leds)updateLeds(d.leds);
+    document.getElementById('devStatus').textContent=d.status||'—';
+    addLog('CMD 0x'+cmd.toString(16).padStart(2,'0')+' → '+d.status);
+  }catch(e){addLog('ERR: '+e.message);}
+}
+
+async function sendBlink(cmd){
+  try{
+    const r=await fetch(API+'/api/blink',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})});
+    const d=await r.json();
+    addLog('Blink: '+(d.enabled?'enabled':'disabled'));
+  }catch(e){addLog('ERR: '+e.message);}
+}
+
+function connectWS(){
+  const host=window.location.hostname;
+  ws=new WebSocket('ws://'+host+':81/');
+  ws.onopen=()=>{
+    document.getElementById('wsStatus').innerHTML='<span class="ws-dot connected"></span>Connected';
+    addLog('WebSocket connected');
+  };
+  ws.onclose=()=>{
+    document.getElementById('wsStatus').innerHTML='<span class="ws-dot disconnected"></span>Disconnected';
+    addLog('WebSocket disconnected, retrying...');
+    setTimeout(connectWS,3000);
+  };
+  ws.onmessage=(e)=>{
+    try{
+      const d=JSON.parse(e.data);
+      if(d.tick!==undefined)document.getElementById('tick').textContent=d.tick;
+      if(d.status)document.getElementById('devStatus').textContent=d.status;
+      if(d.uptime)document.getElementById('uptime').textContent=Math.floor(d.uptime/1000)+'s';
+      if(d.leds)updateLeds(d.leds);
+    }catch(err){}
+  };
+}
+
+async function fetchInitial(){
+  try{
+    const r=await fetch(API+'/api/leds');
+    const d=await r.json();
+    if(d.leds)updateLeds(d.leds.map(l=>l.on));
+  }catch(e){}
+  try{
+    const r=await fetch(API+'/api/status');
+    const d=await r.json();
+    document.getElementById('devStatus').textContent=d.status||'—';
+    document.getElementById('uptime').textContent=Math.floor((d.uptime||0)/1000)+'s';
+  }catch(e){}
+}
+
+initLedGrid();
+fetchInitial();
+connectWS();
+</script>
+</body>
+</html>
+)rawliteral";
+
+void handleDashboard() {
+    server.send_P(200, "text/html", DASHBOARD_HTML);
+}
+
+// ─── WebSocket events ───────────────────────────────────────────────
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
+    switch (type) {
+        case WStype_CONNECTED:
+            clientConnected = true;
+            updateStatus("connected");
+            Serial.printf("[WS] Client #%u connected\n", num);
+            break;
+        case WStype_DISCONNECTED:
+            clientConnected = (webSocket.connectedClients() > 0);
+            if (!clientConnected) updateStatus("idle");
+            Serial.printf("[WS] Client #%u disconnected\n", num);
+            break;
+        case WStype_TEXT: {
+            // Accept commands via WebSocket too
+            String msg = String((char*)payload);
+            Serial.printf("[WS] Message: %s\n", msg.c_str());
+            JsonDocument doc;
+            if (!deserializeJson(doc, msg)) {
+                if (doc["type"] == "command") {
+                    uint8_t cmd = doc["cmd"] | 0;
+                    String pl = doc["payload"] | "";
+                    if (cmd == 0x05 && doc["index"].is<int>()) pl = String((int)doc["index"]);
+                    else if (cmd == 0x06 && doc["index"].is<int>()) {
+                        int st = doc["state"] | 0;
+                        pl = String((int)doc["index"]) + "," + String(st);
+                    }
+                    handleCommand(cmd, pl);
+                } else if (doc["type"] == "blink") {
+                    handleBlinkControl(doc["cmd"] | 0);
+                }
             }
-            updateStatus("blink:off");
             break;
-        case 0x01:
-            blinkEnabled = true;
-            Serial.println("[BLINK] Enabled blink feedback");
-            if (pBlinkStatusChar) {
-                pBlinkStatusChar->setValue("enabled");
-            }
-            updateStatus("blink:on");
-            break;
-        case 0x02:
-            blinkEnabled = !blinkEnabled;
-            Serial.printf("[BLINK] Toggled blink feedback to %s\n", blinkEnabled ? "enabled" : "disabled");
-            if (pBlinkStatusChar) {
-                pBlinkStatusChar->setValue(blinkEnabled ? "enabled" : "disabled");
-            }
-            updateStatus(String("blink:") + (blinkEnabled ? "on" : "off"));
-            break;
-        default:
-            Serial.printf("[BLINK] Unknown control byte 0x%02X\n", cmd);
-            break;
+        }
+        default: break;
     }
 }
 
-class BlinkCtrlCallbacks : public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic* pCharacteristic) override {
-        std::string value = pCharacteristic->getValue();
-        handleBlinkControl(value);
-    }
-};
+// ─── WiFi initialization ────────────────────────────────────────────
+void initWifi() {
+    Serial.printf("[WIFI] Connecting to %s", WIFI_SSID);
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(DEVICE_NAME);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-class BlinkStatusCallbacks : public BLECharacteristicCallbacks {
-    void onRead(BLECharacteristic* pCharacteristic) override {
-        pCharacteristic->setValue(blinkEnabled ? "enabled" : "disabled");
-        Serial.printf("[BLINK STATUS] %s\n", blinkEnabled ? "enabled" : "disabled");
+    int attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < 40) {
+        delay(500);
+        Serial.print(".");
+        attempts++;
     }
-};
 
-// Initialize all LED GPIOs.
-// We also set the pin to the off state to avoid accidental LED on during startup.
-void initLeds() {
-    for (size_t i = 0; i < ledCount; ++i) {
-        pinMode(ledPins[i].pin, OUTPUT);
-        digitalWrite(ledPins[i].pin, ledOffState(ledPins[i].activeLow));
-        Serial.printf("[LED] GPIO %d initialized as OUTPUT, off state=%s\n",
-                      ledPins[i].pin,
-                      ledPins[i].activeLow ? "HIGH" : "LOW");
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("\n[WIFI] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+    } else {
+        Serial.println("\n[WIFI] Connection failed! Starting AP mode...");
+        WiFi.mode(WIFI_AP);
+        WiFi.softAP("EdgeHax-S3-Setup", "edgehax123");
+        Serial.printf("[WIFI] AP started. IP: %s\n", WiFi.softAPIP().toString().c_str());
     }
+
+    // mDNS
+    if (MDNS.begin(MDNS_HOSTNAME)) {
+        MDNS.addService("http", "tcp", 80);
+        MDNS.addService("ws", "tcp", 81);
+        Serial.printf("[MDNS] http://%s.local\n", MDNS_HOSTNAME);
+    }
+
+    // HTTP routes
+    server.on("/", HTTP_GET, handleDashboard);
+    server.on("/api/status",  HTTP_GET,  handleGetStatus);
+    server.on("/api/leds",    HTTP_GET,  handleGetLeds);
+    server.on("/api/rw",      HTTP_POST, handlePostRw);
+    server.on("/api/command", HTTP_POST, handlePostCommand);
+    server.on("/api/blink",   HTTP_GET,  handleGetBlink);
+    server.on("/api/blink",   HTTP_POST, handlePostBlink);
+    // CORS preflight
+    server.on("/api/status",  HTTP_OPTIONS, handleOptions);
+    server.on("/api/leds",    HTTP_OPTIONS, handleOptions);
+    server.on("/api/rw",      HTTP_OPTIONS, handleOptions);
+    server.on("/api/command", HTTP_OPTIONS, handleOptions);
+    server.on("/api/blink",   HTTP_OPTIONS, handleOptions);
+    server.begin();
+    Serial.println("[HTTP] Server started on port 80");
+
+    // WebSocket
+    webSocket.begin();
+    webSocket.onEvent(webSocketEvent);
+    Serial.println("[WS] Server started on port 81");
 }
 
-// Initialize BLE server, services, and characteristics.
-void initBle() {
-    Serial.println("[BLE] Starting BLE server...");
-    BLEDevice::init(DEVICE_NAME);
-    pServer = BLEDevice::createServer();
-    pServer->setCallbacks(new ServerCallbacks());
-
-    // Primary service with read/write and notify characteristics.
-    BLEService* svc1 = pServer->createService("12345678-1234-1234-1234-123456789012");
-    pROChar = svc1->createCharacteristic(
-        "abcdef00-1234-1234-1234-abcdef012345",
-        BLECharacteristic::PROPERTY_READ
-    );
-    pROChar->setCallbacks(new ROCallbacks());
-
-    pRWChar = svc1->createCharacteristic(
-        "abcdef01-1234-1234-1234-abcdef012345",
-        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE
-    );
-    pRWChar->setCallbacks(new RWCallbacks());
-
-    pNtfChar = svc1->createCharacteristic(
-        "abcdef02-1234-1234-1234-abcdef012345",
-        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
-    );
-    pNtfChar->addDescriptor(new BLE2902());
-    pNtfChar->setValue("");
-    svc1->start();
-
-    // Second service for command handling.
-    BLEService* svc2 = pServer->createService("87654321-4321-4321-4321-210987654321");
-    pCmdChar = svc2->createCharacteristic(
-        "fedcba98-7654-3210-fedc-ba9876543210",
-        BLECharacteristic::PROPERTY_WRITE
-    );
-    pCmdChar->setCallbacks(new CmdCallbacks());
-
-    pStsChar = svc2->createCharacteristic(
-        "fedcba99-7654-3210-fedc-ba9876543210",
-        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
-    );
-    pStsChar->addDescriptor(new BLE2902());
-    pStsChar->setCallbacks(new StsCallbacks());
-    pStsChar->setValue(statusValue.c_str());
-    svc2->start();
-
-    // Third service for blink control.
-    BLEService* svc3 = pServer->createService("abcdef10-1234-1234-1234-abcdef012345");
-    pBlinkCtrlChar = svc3->createCharacteristic(
-        "abcdef11-1234-1234-1234-abcdef012345",
-        BLECharacteristic::PROPERTY_WRITE
-    );
-    pBlinkCtrlChar->setCallbacks(new BlinkCtrlCallbacks());
-
-    pBlinkStatusChar = svc3->createCharacteristic(
-        "abcdef12-1234-1234-1234-abcdef012345",
-        BLECharacteristic::PROPERTY_READ
-    );
-    pBlinkStatusChar->setCallbacks(new BlinkStatusCallbacks());
-    pBlinkStatusChar->setValue("enabled");
-    svc3->start();
-
-    BLEAdvertising* advertising = BLEDevice::getAdvertising();
-    advertising->addServiceUUID("12345678-1234-1234-1234-123456789012");
-    advertising->addServiceUUID("abcdef10-1234-1234-1234-abcdef012345");
-    advertising->setScanResponse(true);
-    advertising->start();
-
-    Serial.println("[BLE] Advertising started");
-}
-
+// ─── setup & loop ───────────────────────────────────────────────────
 void setup() {
-    Serial.begin(115200); // Start serial debug output.
-    delay(1000);         // Allow time for the serial monitor to open.
-    Serial.println("\nESP32-S3 BLE LED controller starting...");
-
-    initLeds();          // Initialize LED pins.
-    initBle();           // Initialize BLE stack and services.
+    Serial.begin(115200);
+    delay(1000);
+    Serial.println("\nESP32-S3 WiFi LED controller starting...");
+    initLeds();
+    initWifi();
     updateStatus("ready");
 }
 
 void loop() {
+    server.handleClient();
+    webSocket.loop();
+
     static unsigned long lastNotify = 0;
     static unsigned long lastAppPrint = 0;
     static uint32_t tickCounter = 0;
     unsigned long now = millis();
 
-    // Send periodic BLE notifications when a client is connected.
-    if (deviceConnected) {
+    if (clientConnected) {
         if (now - lastNotify >= notifyInterval) {
             lastNotify = now;
             blinkLed(getNotifyBlinkLed());
             notifyBlinkIndex = (notifyBlinkIndex + 1) % ledCount;
 
-            char message[128];
-            snprintf(message, sizeof(message), "tick:%u status:%s",
-                     ++tickCounter,
-                     statusValue.c_str());
-            if (pNtfChar) {
-                pNtfChar->setValue(message);
-                pNtfChar->notify();
-            }
-            Serial.print("[BLE NTF] ");
-            Serial.println(message);
+            JsonDocument doc;
+            doc["tick"] = ++tickCounter;
+            doc["status"] = statusValue;
+            doc["uptime"] = millis();
+            JsonArray arr = doc["leds"].to<JsonArray>();
+            for (size_t i = 0; i < ledCount; ++i) arr.add(ledStates[i]);
+
+            String msg;
+            serializeJson(doc, msg);
+            webSocket.broadcastTXT(msg);
+            Serial.printf("[WS NTF] %s\n", msg.c_str());
         }
     } else {
-        // No client connected, print a heartbeat every 2 seconds.
         if (now - lastAppPrint >= 2000) {
             lastAppPrint = now;
-            Serial.println("[APP] Waiting for BLE client...");
+            Serial.println("[APP] Waiting for WiFi client...");
         }
     }
 }
