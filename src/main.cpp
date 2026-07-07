@@ -551,7 +551,7 @@ void loop() {
     } else {
         if (now - lastAppPrint >= 2000) {
             lastAppPrint = now;
-            Serial.println("[APP] Waiting for WiFi client...");
+            Serial.printf("[APP] Waiting for WiFi client... IP: %s\n", WiFi.localIP().toString().c_str());
         }
     }
 }
