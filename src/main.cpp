@@ -4,11 +4,12 @@
 #include <WebServer.h>
 #include <WebSocketsServer.h>
 #include <ArduinoJson.h>
+#include "credentials.h"
 
 // ─── WiFi credentials ───────────────────────────────────────────────
-// Change these to match your network before uploading.
-const char* WIFI_SSID     = "YOUR_SSID";
-const char* WIFI_PASSWORD = "YOUR_PASSWORD";
+// Loaded from include/credentials.h (gitignored — edit that file).
+const char* wifi_ssid     = WIFI_SSID;
+const char* wifi_password = WIFI_PASSWORD;
 const char* DEVICE_NAME   = "EdgeHax-S3";
 const char* MDNS_HOSTNAME = "edgehax-s3";  // edgehax-s3.local
 
@@ -459,10 +460,10 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length)
 
 // ─── WiFi initialization ────────────────────────────────────────────
 void initWifi() {
-    Serial.printf("[WIFI] Connecting to %s", WIFI_SSID);
+    Serial.printf("[WIFI] Connecting to %s", wifi_ssid);
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(DEVICE_NAME);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.begin(wifi_ssid, wifi_password);
 
     int attempts = 0;
     while (WiFi.status() != WL_CONNECTED && attempts < 40) {
